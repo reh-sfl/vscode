@@ -33,7 +33,6 @@ const workerStarted = fetch(`${assets}pdf.worker.min.mjs`).then(response => resp
 
 const eventBus = new EventBus();
 const linkService = new PDFLinkService({ eventBus });
-const style = getComputedStyle(document.documentElement);
 const viewer = new PDFViewer({
 	container,
 	eventBus,
@@ -42,10 +41,6 @@ const viewer = new PDFViewer({
 	annotationMode: AnnotationMode.ENABLE,
 	annotationEditorMode: AnnotationEditorType.DISABLE,
 	imageResourcesPath: new URL('images/', import.meta.url).href,
-	// Show documents in the colors of high contrast themes, like other editors
-	pageColors: document.body.className.includes('vscode-high-contrast')
-		? { background: style.getPropertyValue('--vscode-editor-background'), foreground: style.getPropertyValue('--vscode-editor-foreground') }
-		: undefined,
 });
 linkService.setViewer(viewer);
 
@@ -53,7 +48,49 @@ let loadingTask: PDFDocumentLoadingTask | undefined;
 let loads = Promise.resolve();
 let latestLoad = 0;
 let sectionDestinations: Destination[] = [];
+let pageLabels: string[] | null = null;
 let setPassword: ((password: string) => void) | undefined;
+
+/**
+ * Returns the colors of high contrast themes, to show documents in them like other editors, or
+ * `undefined` to show documents in their own colors.
+ */
+function getPageColors(): { background: string; foreground: string } | undefined {
+	if (!document.body.classList.contains('vscode-high-contrast')) {
+		return undefined;
+	}
+	const style = getComputedStyle(document.documentElement);
+	return { background: style.getPropertyValue('--vscode-editor-background'), foreground: style.getPropertyValue('--vscode-editor-foreground') };
+}
+
+/**
+ * Shows `pdfDocument` in the colors of the current theme, at the position in the state if there is
+ * one. pdf.js only applies the colors when it creates the pages of a document.
+ */
+function showDocument(pdfDocument: PDFDocumentProxy, isCurrent: () => boolean): void {
+	const location = vscode.getState()?.location;
+	const restore = () => {
+		viewer.currentScaleValue = 'auto';
+		if (location) {
+			// The new version of the file may have fewer pages
+			linkService.setHash(location.replace(/^page=\d+/, page => `page=${Math.min(Number(page.slice(5)), pdfDocument.numPages)}`));
+		}
+	};
+	eventBus.on('pagesinit', () => {
+		// The labels of the previous pages are gone when the document is shown again
+		if (pageLabels && isCurrent()) {
+			viewer.setPageLabels(pageLabels);
+		}
+		restore();
+		// Until all pages are known, pages have the size of the first one, so like the viewer of
+		// pdf.js, restore the position again when some pages have another size
+		void viewer.pagesPromise?.then(() => location && !viewer.hasEqualPageSizes && isCurrent() && restore());
+	}, { once: true });
+	viewer.pageColors = getPageColors() ?? null;
+	// pdf.js sets the background of the pages for the colors, but doesn't remove it without them
+	container.querySelector<HTMLDivElement>('.pdfViewer')?.style.removeProperty('--page-bg-color');
+	viewer.setDocument(pdfDocument);
+}
 
 async function load(data: Uint8Array, id: number): Promise<void> {
 	await workerStarted;
@@ -78,26 +115,14 @@ async function load(data: Uint8Array, id: number): Promise<void> {
 
 	try {
 		const pdfDocument = await task.promise;
+		pageLabels = null;
 		// Restore the position after a reload or after the editor was hidden
-		const location = vscode.getState()?.location;
-		const restore = () => {
-			viewer.currentScaleValue = 'auto';
-			if (location) {
-				// The new version of the file may have fewer pages
-				linkService.setHash(location.replace(/^page=\d+/, page => `page=${Math.min(Number(page.slice(5)), pdfDocument.numPages)}`));
-			}
-		};
-		eventBus.on('pagesinit', () => {
-			restore();
-			// Until all pages are known, pages have the size of the first one, so like the viewer of
-			// pdf.js, restore the position again when some pages have another size
-			void viewer.pagesPromise?.then(() => location && !viewer.hasEqualPageSizes && id === latestLoad && restore());
-		}, { once: true });
-		viewer.setDocument(pdfDocument);
+		showDocument(pdfDocument, () => id === latestLoad);
 		linkService.setDocument(pdfDocument);
 		message.textContent = '';
 
-		const [pageLabels, sections] = await Promise.all([pdfDocument.getPageLabels(), getSections(pdfDocument)]);
+		const [labels, sections] = await Promise.all([pdfDocument.getPageLabels(), getSections(pdfDocument)]);
+		pageLabels = labels;
 		viewer.setPageLabels(pageLabels);
 		sectionDestinations = sections.map(section => section.destination);
 		vscode.postMessage({ type: 'loaded', pageCount: pdfDocument.numPages, pageLabels, outline: sections.map(({ title, level, page }) => ({ title, level, page })) });
@@ -205,5 +230,17 @@ window.addEventListener('resize', () => {
 
 // Keyboard navigation scrolls the focused element, so move focus from the webview to the document
 window.addEventListener('focus', () => container.focus());
+
+// The webview updates the classes and the colors of the theme in place, so show the document again
+// when the theme changes to, from or between the colors of high contrast themes
+const themeObserver = new MutationObserver(() => {
+	const pdfDocument = viewer.pdfDocument;
+	// While a newer version of the file loads, the shown document is already destroyed
+	if (pdfDocument && !pdfDocument.loadingTask.destroyed && JSON.stringify(getPageColors() ?? null) !== JSON.stringify(viewer.pageColors)) {
+		showDocument(pdfDocument, () => viewer.pdfDocument === pdfDocument);
+	}
+});
+themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
 
 vscode.postMessage({ type: 'ready' });
